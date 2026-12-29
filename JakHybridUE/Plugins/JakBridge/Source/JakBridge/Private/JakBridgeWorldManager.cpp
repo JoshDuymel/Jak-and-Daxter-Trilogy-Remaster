@@ -1,4 +1,5 @@
 #include "JakBridgeWorldManager.h"
+#include "Bridge/JakDuymsWaterAdapter.h"
 #include "JakBridgeActorVisual.h"
 #include "JakBridgeCameraActor.h"
 #include "JakBridgeModule.h"
@@ -38,6 +39,7 @@
 #include "Serialization/JsonReader.h"
 #include "Serialization/JsonSerializer.h"
 #include "Sound/SoundWaveProcedural.h"
+#include "Templates/UniquePtr.h"
 #include "UnrealClient.h"
 
 #if WITH_EDITOR
@@ -55,6 +57,8 @@ AJakBridgeWorldManager::AJakBridgeWorldManager()
 	PrimaryActorTick.bCanEverTick = true;
 	PrimaryActorTick.TickGroup = TG_PrePhysics;
 }
+
+AJakBridgeWorldManager::~AJakBridgeWorldManager() = default;
 
 static FString NormalizeModelKey(const FString& ModelName)
 {
@@ -764,6 +768,7 @@ void AJakBridgeWorldManager::BeginPlay()
 				break;
 			}
 		}
+		DuymsWaterAdapter = MakeUnique<FJakDuymsWaterAdapter>();
 
 		// Live instanced billboard renderers for bridged OpenGOAL BucketId::SPRITE effects (additive & alpha)
 		SpriteAdditiveMaterial = LoadObject<UMaterialInterface>(nullptr, TEXT("/Game/Sandover/M_JakSpriteAdditive.M_JakSpriteAdditive"));
@@ -1763,6 +1768,10 @@ void AJakBridgeWorldManager::EndPlay(const EEndPlayReason::Type EndPlayReason)
 	LobbyMusicActiveGame = EJakGameId::None;
 	LobbyMusicByteOffset = 0;
 	LobbyMusicFadeAlpha = 0.0f;
+	if (DuymsWaterAdapter)
+	{
+		DuymsWaterAdapter->Shutdown(GetWorld());
+	}
 	Super::EndPlay(EndPlayReason);
 }
 
@@ -2392,13 +2401,26 @@ void AJakBridgeWorldManager::UpdateBiomeAtmosphere(const JakBridgeFrameSlot& Fra
 		}
 	}
 
+	const FVector CamUE = FJakCoordMath::GoalPosToUE(Frame.camera.pos);
+	UWorld* World = GetWorld();
+	UGameInstance* GI = GetGameInstance();
+	UJakBridgeSubsystem* Bridge = GI ? GI->GetSubsystem<UJakBridgeSubsystem>() : nullptr;
+	const bool bSimPaused = (World && World->IsPaused()) ||
+		(Bridge && Bridge->IsMenuPaused()) ||
+		(Frame.world.master_mode == JAK_MODE_PAUSE) ||
+		(Frame.world.master_mode == JAK_MODE_FREEZE);
+
+	const bool bSurgeOwnsOcean = (DuymsWaterAdapter &&
+		DuymsWaterAdapter->SyncOceanForFrame(
+			World, ActiveGameId, Primary, bHasCoastalLevel, OceanZ, CamUE,
+			AreActiveSublevelsVisible(), bSimPaused));
+
 	if (AActor* Ocean = CachedOceanActor.Get())
 	{
-		Ocean->SetActorHiddenInGame(!bHasCoastalLevel);
-		if (bHasCoastalLevel)
+		Ocean->SetActorHiddenInGame(bSurgeOwnsOcean || !bHasCoastalLevel);
+		if (!bSurgeOwnsOcean && bHasCoastalLevel)
 		{
 			// Track active camera XY so sailing (fishermans-boat clone-anim) never leaves the ocean grid behind
-			const FVector CamUE = FJakCoordMath::GoalPosToUE(Frame.camera.pos);
 			const double SnapX = FMath::GridSnap(static_cast<double>(CamUE.X), 10000.0);
 			const double SnapY = FMath::GridSnap(static_cast<double>(CamUE.Y), 10000.0);
 			Ocean->SetActorLocation(FVector(SnapX, SnapY, OceanZ));
@@ -2746,6 +2768,10 @@ void AJakBridgeWorldManager::UpdateSunFromTimeOfDay(float TimeOfDayHours)
 			PPV->Settings.BloomIntensity = UserBloomIntensity;
 		}
 	}
+	if (DuymsWaterAdapter)
+	{
+		DuymsWaterAdapter->NotifySunUpdated(GetWorld());
+	}
 }
 
 void AJakBridgeWorldManager::UpdateEcoSprites(const JakBridgeFrameSlot& Frame)
@@ -3040,6 +3066,10 @@ void AJakBridgeWorldManager::ResetForGameSwitch(EJakGameId NewGameId)
 		CurrentEcoForm = 0;
 		ApplyCharacterSkinToActiveAndPooledActors(NewGameId);
 
+		if (DuymsWaterAdapter)
+		{
+			DuymsWaterAdapter->ResetTransientStateForGameSwitch();
+		}
 		UE_LOG(LogJakBridge, Log, TEXT("[WorldManager] Instant lobby swap %d -> %d in %.1f ms (pooled_actors=%d, cached_sublevels=%d)"),
 			OldIdx + 1, NewIdx + 1, (FPlatformTime::Seconds() - SwitchStartSec) * 1000.0,
 			ActiveActors.Num(), NewCache.Sublevels.Num());
@@ -3071,6 +3101,10 @@ void AJakBridgeWorldManager::ResetForGameSwitch(EJakGameId NewGameId)
 	if (ZoomerBoatActor.IsValid())
 	{
 		ZoomerBoatActor->SetActorHiddenInGame(true);
+	}
+	if (DuymsWaterAdapter)
+	{
+		DuymsWaterAdapter->Shutdown(GetWorld());
 	}
 	if (LobbyPreviewZoomer)
 	{
@@ -3613,6 +3647,16 @@ void AJakBridgeWorldManager::Tick(float DeltaTime)
 	UpdateEcoSprites(Frame);
 	UpdateRiftGate(Frame, DeltaTime);
 	UpdateZoomerBoatVisual(Frame);
+	if (DuymsWaterAdapter && DuymsWaterAdapter->IsActive())
+	{
+		const bool bPaused = World->IsPaused() || Bridge->IsMenuPaused() ||
+			(Frame.world.master_mode == JAK_MODE_PAUSE) ||
+			(Frame.world.master_mode == JAK_MODE_FREEZE);
+		const bool bBoatActive = (Frame.world.active_trilogy_flags & JAK_TRILOGY_FLAG_BOAT_ZOOMER) != 0;
+		const FVector JakUE = FJakCoordMath::GoalPosToUE(Frame.world.jak_pos);
+		DuymsWaterAdapter->TickRipples(
+			World, DeltaTime, JakUE, bHasLiveRacer, LastRacerRootXf.GetLocation(), bBoatActive, bPaused);
+	}
 	UpdateLobbyStudioPreview(Frame, DeltaTime);
 
 	if (ExplodingZoomerVisual)

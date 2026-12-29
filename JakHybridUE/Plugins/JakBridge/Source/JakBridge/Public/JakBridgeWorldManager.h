@@ -6,6 +6,7 @@
 #include "JakBridgeWorldManager.generated.h"
 
 class AJakBridgeActorVisual;
+class FJakDuymsWaterAdapter;
 class ADirectionalLight;
 class AExponentialHeightFog;
 class APostProcessVolume;
@@ -25,6 +26,7 @@ class JAKBRIDGE_API AJakBridgeWorldManager : public AActor
 
 public:
 	AJakBridgeWorldManager();
+	virtual ~AJakBridgeWorldManager() override;
 
 	void SetUseAuthenticCharacters(bool bAuthentic);
 	bool GetUseAuthenticCharacters() const { return bUseAuthenticCharacters; }
@@ -220,6 +222,7 @@ private:
 	TWeakObjectPtr<AExponentialHeightFog> CachedHeightFog;
 	TWeakObjectPtr<APostProcessVolume> CachedPostProcess;
 	TWeakObjectPtr<AActor> CachedOceanActor;
+	TUniquePtr<FJakDuymsWaterAdapter> DuymsWaterAdapter;
 	bool bHasRiftGatePos = false;
 	FVector RiftGateLocationUE = FVector::ZeroVector;
 	EJakGameId RiftGateTargetGame = EJakGameId::Jak2;
